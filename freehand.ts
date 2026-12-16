@@ -37,10 +37,15 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const STATUS_CUSTOM_TYPE = "freehand-status";
 const REJECTION_CUSTOM_TYPE = "freehand-rejection";
 const CLOCK_CUSTOM_TYPE = "freehand-clock";
+const ENV_CACHE_CUSTOM_TYPE = "freehand-env-cache";
 const CONTEXT_TOOL = "context";
 
 /** 状态行是否同时显示给用户（false = 只进模型上下文，界面干净）。 */
@@ -234,6 +239,110 @@ function pairClosure(entries: VisibleEntry[], seeds: string[]): Set<string> | nu
   return set;
 }
 
+// ---------- env-facts（原 env-facts.js 物理合并，freehand 式加固） ----------
+//
+// 加固 1（持久化）：env 缓存经 custom 条目落盘（复用 freehand-clock 模式）。
+//   resume 后 "As of" 仍字节级稳定，pi 的 section diff 无补丁可打；原纯内存
+//   Map 在进程重启后变冷，首次运行会重新渲染新时间戳、白白 patch 一次。
+// 加固 2（错误可见）：会失败的事实（pi_version/git_branch/cwd/platform）失败时
+//   渲染 "(unavailable: 原因)" 而非静默省略——模型能区分"不是仓库"和"git
+//   坏了"。合法可选（thinking_level/session_name 未设置）仍静默省略。
+
+type EnvCache = { key: string; text: string };
+let envCache: Map<string, EnvCache> = new Map();
+let persistedEnvSeed: EnvCache | undefined; // session_start 时从持久化条目恢复的种子
+let piVersion: string | undefined;
+let piVersionResolved = false;
+
+async function getGitBranch(cwd: string): Promise<{ branch?: string; unavailable?: string }> {
+  try {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
+      { cwd, windowsHide: true, timeout: 5000 },
+    );
+    const branch = stdout.trim();
+    return branch.length > 0 ? { branch } : { unavailable: "detached HEAD" };
+  } catch (err: any) {
+    const msg = String(err?.message ?? err);
+    if (/not a git repository/i.test(msg)) return { unavailable: "not a git repository" };
+    if (/ENOENT/i.test(msg)) return { unavailable: "git unavailable" };
+    if (/timeout/i.test(msg)) return { unavailable: "probe timeout" };
+    return { unavailable: `probe failed: ${msg.slice(0, 60)}` };
+  }
+}
+
+async function getPiVersion(): Promise<string | undefined> {
+  if (piVersionResolved) return piVersion;
+  piVersionResolved = true;
+  try {
+    const mod = await import("@earendil-works/pi-coding-agent");
+    if (typeof (mod as any).VERSION === "string" && (mod as any).VERSION.length > 0)
+      piVersion = (mod as any).VERSION;
+  } catch {
+    // 失败原因由调用方渲染为 unavailable 标记（加固 2）
+  }
+  return piVersion;
+}
+
+async function collectEnvFacts(ctx: any): Promise<Record<string, string>> {
+  const facts: Record<string, string> = {};
+  try {
+    facts.cwd = JSON.stringify(ctx.cwd);
+  } catch {
+    facts.cwd = "(unavailable: serialization failed)";
+  }
+  try {
+    facts.platform = `${process.platform}/${process.arch}`;
+  } catch {
+    facts.platform = "(unavailable)";
+  }
+  const version = await getPiVersion();
+  facts.pi_version = version ?? "(unavailable: import failed)";
+  const br = await getGitBranch(ctx.cwd);
+  facts.git_branch = br.branch ?? `(unavailable: ${br.unavailable})`;
+  try {
+    if (typeof ctx.thinkingLevel === "string" && ctx.thinkingLevel.length > 0)
+      facts.thinking_level = ctx.thinkingLevel;
+  } catch {}
+  try {
+    const name = ctx.sessionManager?.getSessionName?.();
+    if (typeof name === "string" && name.length > 0) facts.session_name = name;
+  } catch {}
+  try {
+    facts.session = String(ctx.sessionManager.getSessionId());
+  } catch {}
+  return facts;
+}
+
+function formatEnv(facts: Record<string, string>, asOf: string): string {
+  const lines = Object.entries(facts).map(([key, value]) => `${key}: ${value}`);
+  return `As of ${asOf}\n${lines.join("\n")}`;
+}
+
+async function renderEnv(pi: ExtensionAPI, ctx: any): Promise<string> {
+  let sessionId: string;
+  try {
+    sessionId = ctx.sessionManager?.getSessionId();
+  } catch {
+    return ""; // 无 session id → 无稳定缓存键，跳过注入
+  }
+  const facts = await collectEnvFacts(ctx);
+  const key = JSON.stringify(facts);
+  let cached = envCache.get(sessionId);
+  if (!cached && persistedEnvSeed) {
+    // resume 种子：事实未变则直接复用持久化文本（As-of 字节级稳定）
+    cached = persistedEnvSeed;
+    envCache.set(sessionId, cached);
+  }
+  if (cached === undefined || cached.key !== key) {
+    cached = { key, text: formatEnv(facts, new Date().toISOString()) };
+    envCache.set(sessionId, cached);
+    pi.appendEntry(ENV_CACHE_CUSTOM_TYPE, cached); // 加固 1：持久化
+  }
+  return cached.text;
+}
+
 // ---------- 扩展主体 ----------
 
 export default function (pi: ExtensionAPI) {
@@ -256,12 +365,19 @@ export default function (pi: ExtensionAPI) {
     lastErrorText = null;
     rollbackCount = 0;
     warnLevel = 0;
+    envCache = new Map(); // env-facts 缓存随会话重建（加固 1：从持久化条目恢复）
+    persistedEnvSeed = undefined;
     const entries = ctx.sessionManager.getEntries();
     let persisted: number | undefined;
+    let lastEnv: EnvCache | undefined;
     for (const entry of entries) {
       if (entry.type === "custom" && entry.customType === CLOCK_CUSTOM_TYPE) {
         const data = entry.data as ClockData | undefined;
         if (data && typeof data.t0 === "number") persisted = data.t0;
+      }
+      if (entry.type === "custom" && entry.customType === ENV_CACHE_CUSTOM_TYPE) {
+        const data = entry.data as EnvCache | undefined;
+        if (data && typeof data.key === "string" && typeof data.text === "string") lastEnv = data;
       }
     }
     if (typeof persisted === "number") {
@@ -270,6 +386,16 @@ export default function (pi: ExtensionAPI) {
       t0 = Date.now();
       pi.appendEntry(CLOCK_CUSTOM_TYPE, { t0 } satisfies ClockData);
     }
+    if (lastEnv) persistedEnvSeed = lastEnv;
+  });
+
+  // ---------- env-facts：环境事实注入（before_agent_start） ----------
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    const text = await renderEnv(pi, ctx);
+    const sections = event.systemPromptOptions.sections;
+    if (text) sections.env = text;
+    else delete sections.env;
   });
 
   // ---------- 机制三：每轮状态行 ----------
